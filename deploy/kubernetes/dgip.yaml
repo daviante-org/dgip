@@ -184,7 +184,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: dgip
-          image: ghcr.io/daviante-org/dgip:1.0.0
+          image: ghcr.io/daviante-org/dgip:1.0.1
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false

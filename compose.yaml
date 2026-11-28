@@ -6,7 +6,7 @@
 #   - Podman:  podman compose up -d
 #
 # Pulls the official versioned image from GitHub Container Registry
-# (`ghcr.io/daviante-org/dgip:1.0.0`) or builds locally when `--build` is passed.
+# (`ghcr.io/daviante-org/dgip:1.0.1`) or builds locally when `--build` is passed.
 # ==============================================================================
 
 services:
@@ -38,7 +38,7 @@ services:
 
   # Hardened DGIP Rust lookup, registry synchronization, and snapshot service.
   dgip:
-    image: ghcr.io/daviante-org/dgip:1.0.0
+    image: ghcr.io/daviante-org/dgip:1.0.1
     build:
       context: .
       dockerfile: Dockerfile

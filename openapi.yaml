@@ -5,7 +5,7 @@ info:
   description: Self-hosted 4-layer IP intelligence API (ASN, RPKI route validation, RFC 8805 sub-national
     geolocation, cloud/CDN/Tor/privacy-relay/threat classification) compiled directly from official RIRs,
     RIPE RIS, RPKI VRPs, provider geofeeds, and open security feeds.
-  version: 1.0.0
+  version: 1.0.1
   termsOfService: https://github.com/daviante-org/dgip-data/blob/main/docs/TERMS.md
   contact:
     name: Daviante
@@ -1834,7 +1834,7 @@ components:
           title: Version
           description: Running DGIP semantic version.
           examples:
-          - 1.0.0
+          - 1.0.1
       type: object
       required:
       - version
@@ -1842,7 +1842,7 @@ components:
       description: Container process liveness response.
       example:
         status: ok
-        version: 1.0.0
+        version: 1.0.1
     HealthReadyResponse:
       properties:
         status:

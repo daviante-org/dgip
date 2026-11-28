@@ -18,7 +18,7 @@ image:
   # Official multi-arch image published to GitHub Container Registry
   repository: ghcr.io/daviante-org/dgip
   pullPolicy: IfNotPresent
-  # Overrides the image tag whose default is the chart appVersion ("1.0.0")
+  # Overrides the image tag whose default is the chart appVersion ("1.0.1")
   tag: ""
 
 # Optional imagePullSecrets if pulling from a private GHCR mirror
