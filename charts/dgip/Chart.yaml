@@ -6,9 +6,10 @@
 apiVersion: v2
 name: dgip
 description: >-
-  Self-hosted IPv4 & IPv6 Autonomous System (ASN) and country geolocation service
-  compiled directly from official RIR and RIPE RIS routing registries. Supports
-  standard Kubernetes and Red Hat OpenShift (restricted-v2 SCC & Routes).
+  Self-hosted 4-layer IPv4 & IPv6 network, geolocation, RPKI route validation, and security
+  intelligence service compiled directly from official RIRs, RIPE RIS, RPKI VRPs, RFC 8805
+  geofeeds, and open security feeds. Supports standard Kubernetes and Red Hat OpenShift
+  (restricted-v2 SCC & Routes).
 type: application
 version: 1.0.0
 appVersion: "1.0.0"

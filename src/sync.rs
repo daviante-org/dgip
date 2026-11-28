@@ -27,10 +27,10 @@ use crate::release_notes::{
     compute_diff_and_release_notes, format_iso_week_version, format_release_title,
 };
 use crate::types::{
-    CompiledTables, DgipError, DgipResult, FeedSourceSpec, PackagedSnapshot, RuntimeCatalog,
-    SpecialRangeRuleV4, SpecialRangeRuleV6, ADVISORY_LOCK_KEY,
+    CompiledTables, DbState, DgipError, DgipResult, FeedSourceSpec, PackagedSnapshot,
+    RuntimeCatalog, SpecialRangeRuleV4, SpecialRangeRuleV6, ADVISORY_LOCK_KEY, VERSION,
 };
-use chrono::{Datelike, SecondsFormat, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, SecondsFormat, Utc};
 use futures_util::future::try_join_all;
 use std::collections::HashSet;
 use std::future::Future;
@@ -41,6 +41,176 @@ use std::time::{Duration, Instant};
 use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
 
 pub const PRIMARY_RIR_FAST_TIMEOUT_SECONDS: f64 = 25.0;
+pub const WEEKLY_RELEASE_RETRY_BACKOFF_SECONDS: i64 = 900;
+
+/// Determine whether the scheduled weekly snapshot evaluation is due at `now_utc`.
+///
+/// Checks whether a release evaluation has succeeded at or after this ISO week's scheduled
+/// `(weekly_release_weekday, weekly_release_utc_hour)` boundary, and retries failed attempts
+/// after a 15-minute backoff across the remainder of the week so transient RIR timeouts never
+/// skip an entire ISO week.
+pub fn is_weekly_release_due(
+    now_utc: DateTime<Utc>,
+    state: &DbState,
+    weekly_release_enabled: bool,
+    weekly_release_weekday: i32,
+    weekly_release_utc_hour: i32,
+    version_prefix: &str,
+) -> bool {
+    if !weekly_release_enabled {
+        return false;
+    }
+
+    let days_from_monday = i64::from(now_utc.weekday().num_days_from_monday());
+    let monday_date = now_utc.date_naive() - ChronoDuration::days(days_from_monday);
+    let target_date =
+        monday_date + ChronoDuration::days(i64::from(weekly_release_weekday.clamp(0, 6)));
+    let target_hour = (weekly_release_utc_hour.clamp(0, 23)) as u32;
+    let Some(scheduled_naive) = target_date.and_hms_opt(target_hour, 0, 0) else {
+        return false;
+    };
+    let scheduled_this_week = scheduled_naive.and_utc();
+
+    if now_utc < scheduled_this_week {
+        return false;
+    }
+
+    if state
+        .last_release_success_at
+        .is_some_and(|succ| succ >= scheduled_this_week)
+    {
+        return false;
+    }
+
+    if state.last_release_success_at.is_none() && state.last_release_attempt_at.is_none() {
+        let iso_wk = now_utc.iso_week();
+        let week_base = format!("{version_prefix}{}.W{:02}", iso_wk.year(), iso_wk.week());
+        if state
+            .active_version
+            .as_deref()
+            .is_some_and(|v| v == week_base || v.starts_with(&format!("{week_base}.")))
+        {
+            return false;
+        }
+    }
+
+    if let Some(attempt_ts) = state.last_release_attempt_at {
+        if attempt_ts >= scheduled_this_week
+            && (now_utc - attempt_ts).num_seconds() < WEEKLY_RELEASE_RETRY_BACKOFF_SECONDS
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Determine whether a background daily live sync is due at `now_utc`, retrying after 15 minutes
+/// when the previous attempt failed instead of waiting the full 24-hour interval.
+pub fn is_live_sync_due(
+    now_utc: DateTime<Utc>,
+    state: &DbState,
+    live_sync_interval_seconds: i64,
+) -> bool {
+    if live_sync_interval_seconds <= 0 {
+        return false;
+    }
+    if state.last_sync_error.is_some() {
+        if let Some(attempt_ts) = state.last_sync_attempt_at {
+            let retry_interval =
+                live_sync_interval_seconds.min(WEEKLY_RELEASE_RETRY_BACKOFF_SECONDS);
+            return (now_utc - attempt_ts).num_seconds() >= retry_interval;
+        }
+    }
+    match state.last_sync_success_at.or(state.last_sync_attempt_at) {
+        None => true,
+        Some(dt) => (now_utc - dt).num_seconds() >= live_sync_interval_seconds,
+    }
+}
+
+async fn notify_github_repository_dispatch(repo: &str, token: &str, version: &str) {
+    let valid_repo = repo.split_once('/').is_some_and(|(owner, name)| {
+        !owner.is_empty()
+            && !name.is_empty()
+            && !name.contains('/')
+            && owner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    });
+    if !valid_repo {
+        tracing::warn!("Skipping GitHub repository_dispatch: invalid repo {repo:?}");
+        return;
+    }
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let verified_addrs = match tokio::task::spawn_blocking(|| {
+        verify_public_upstream_host("api.github.com", &[], &[])
+    })
+    .await
+    {
+        Ok(Ok(addrs)) => addrs
+            .into_iter()
+            .map(|sa| SocketAddr::new(sa.ip(), 443))
+            .collect::<Vec<_>>(),
+        Ok(Err(e)) => {
+            tracing::warn!("GitHub dispatch DNS check failed: {e}");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!("GitHub dispatch DNS task failed: {e}");
+            return;
+        }
+    };
+
+    let ua = format!("dgip/{VERSION} (+https://daviante.org)");
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .user_agent(ua)
+        .resolve_to_addrs("api.github.com", &verified_addrs)
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("Failed building GitHub dispatch HTTPS client: {e}");
+            return;
+        }
+    };
+
+    let url = format!("https://api.github.com/repos/{repo}/dispatches");
+    let payload = serde_json::json!({
+        "event_type": "dgip-snapshot",
+        "client_payload": { "version": version }
+    });
+
+    match client
+        .post(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .bearer_auth(token)
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            tracing::info!("Triggered GitHub repository_dispatch on {repo} for {version}.");
+        }
+        Ok(resp) => {
+            tracing::warn!(
+                "GitHub repository_dispatch on {repo} for {version} returned HTTP {}.",
+                resp.status()
+            );
+        }
+        Err(err) => {
+            let safe_err = err.to_string().replace(token, "{REDACTED}");
+            tracing::warn!("GitHub repository_dispatch on {repo} failed: {safe_err}");
+        }
+    }
+}
 
 const MAX_BOOTSTRAP_BUNDLE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_BOOTSTRAP_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
@@ -1030,6 +1200,11 @@ impl SyncManager {
 
         self.warm_and_prune_cache(&packaged, &retained).await?;
 
+        if let Some(token) = self.settings.github_dispatch_token.as_deref() {
+            notify_github_repository_dispatch(&self.settings.github_dispatch_repo, token, &version)
+                .await;
+        }
+
         Ok(CutReleaseResponse {
             status: "released".to_string(),
             version: Some(version.clone()),
@@ -1110,27 +1285,20 @@ impl SyncManager {
                 };
 
                 let now_utc = Utc::now();
-                let current_weekday = now_utc.weekday().num_days_from_monday() as i32;
-                let current_hour = now_utc.hour() as i32;
 
-                if cat.weekly_release_enabled
-                    && current_weekday == cat.weekly_release_weekday
-                    && current_hour >= cat.weekly_release_utc_hour
-                {
-                    let last_rel_ref = state
-                        .last_release_attempt_at
-                        .or(state.last_release_success_at);
-                    let already_ran_today = last_rel_ref
-                        .map(|dt| dt.date_naive() == now_utc.date_naive())
-                        .unwrap_or(false);
-
-                    if !already_ran_today {
-                        if let Err(e) = mgr.run_weekly_release(false, None).await {
-                            tracing::warn!("Background weekly release error: {e}");
-                        }
-                        if let Ok(updated_state) = mgr.db.get_state().await {
-                            state = updated_state;
-                        }
+                if is_weekly_release_due(
+                    now_utc,
+                    &state,
+                    cat.weekly_release_enabled,
+                    cat.weekly_release_weekday,
+                    cat.weekly_release_utc_hour,
+                    &cat.version_prefix,
+                ) {
+                    if let Err(e) = mgr.run_weekly_release(false, None).await {
+                        tracing::warn!("Background weekly release error: {e}");
+                    }
+                    if let Ok(updated_state) = mgr.db.get_state().await {
+                        state = updated_state;
                     }
                 }
 
@@ -1138,16 +1306,9 @@ impl SyncManager {
                     break;
                 }
 
-                if cat.live_sync_interval_seconds > 0 {
-                    let last_sync_ref = state.last_sync_attempt_at.or(state.last_sync_success_at);
-                    let due = match last_sync_ref {
-                        None => true,
-                        Some(dt) => (now_utc - dt).num_seconds() >= cat.live_sync_interval_seconds,
-                    };
-                    if due {
-                        if let Err(e) = mgr.run_live_sync(false).await {
-                            tracing::warn!("Background live sync error: {e}");
-                        }
+                if is_live_sync_due(now_utc, &state, cat.live_sync_interval_seconds) {
+                    if let Err(e) = mgr.run_live_sync(false).await {
+                        tracing::warn!("Background live sync error: {e}");
                     }
                 }
             }

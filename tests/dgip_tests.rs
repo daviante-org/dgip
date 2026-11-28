@@ -52,10 +52,11 @@ use dgip::release_notes::{
 use dgip::seed_data::{DEFAULT_CONTINENTS, DEFAULT_COUNTRIES, DEFAULT_SOURCE_ATTRIBUTION};
 use dgip::swagger::{build_branded_openapi_schema, PUBLIC_OPENAPI_PATHS};
 use dgip::sync::{
-    fetch_single_feed_with_fallback, rir_nro_mirror_url, PRIMARY_RIR_FAST_TIMEOUT_SECONDS,
+    fetch_single_feed_with_fallback, is_live_sync_due, is_weekly_release_due, rir_nro_mirror_url,
+    PRIMARY_RIR_FAST_TIMEOUT_SECONDS,
 };
 use dgip::types::{
-    format_ipv4, DgipError, FeedSourceSpec, IpNet, SEC_CDN, SEC_CLOUD, SEC_DATACENTER,
+    format_ipv4, DbState, DgipError, FeedSourceSpec, IpNet, SEC_CDN, SEC_CLOUD, SEC_DATACENTER,
     SEC_PRIVACY_RELAY, SEC_THREAT, SEC_TOR_EXIT,
 };
 use serde_json::{json, Value};
@@ -1515,4 +1516,91 @@ fn test_enrichment_layers_2_3_and_4() {
     );
     assert_eq!(merged_sec[1].provider, "cloudflare");
     assert_eq!(merged_sec[1].threat_feeds, "feodo_c2,spamhaus_drop");
+}
+
+// ============================================================================
+// 16. Weekly Release & Live Sync Scheduler Retry Backoff (No 7-Day Lockout)
+// ============================================================================
+#[test]
+fn test_weekly_release_and_live_sync_scheduler_retry_logic() {
+    // ISO week 2026-W49 starts Monday 2026-11-30; scheduled slot is Monday 02:00 UTC (weekday=0, hour=2)
+    let before_slot = Utc.with_ymd_and_hms(2026, 11, 30, 1, 59, 0).unwrap();
+    let at_slot = Utc.with_ymd_and_hms(2026, 11, 30, 2, 0, 30).unwrap();
+    let prev_week_success = Utc.with_ymd_and_hms(2026, 11, 23, 2, 1, 0).unwrap();
+
+    let mut st = DbState {
+        initial_bootstrapped: true,
+        active_version: Some("v2026.W48".to_string()),
+        last_release_success_at: Some(prev_week_success),
+        ..DbState::default()
+    };
+
+    assert!(!is_weekly_release_due(before_slot, &st, true, 0, 2, "v"));
+    assert!(is_weekly_release_due(at_slot, &st, true, 0, 2, "v"));
+
+    // Transient RIR failure at Monday 02:00:30 UTC: backs off 15 minutes, then retries same day AND Tuesday
+    st.last_release_attempt_at = Some(at_slot);
+    st.last_release_error = Some("transient RIR timeout".to_string());
+
+    let five_min_later = Utc.with_ymd_and_hms(2026, 11, 30, 2, 5, 0).unwrap();
+    assert!(!is_weekly_release_due(five_min_later, &st, true, 0, 2, "v"));
+
+    let sixteen_min_later = Utc.with_ymd_and_hms(2026, 11, 30, 2, 16, 30).unwrap();
+    assert!(is_weekly_release_due(
+        sixteen_min_later,
+        &st,
+        true,
+        0,
+        2,
+        "v"
+    ));
+
+    let tuesday_catchup = Utc.with_ymd_and_hms(2026, 12, 1, 3, 0, 0).unwrap();
+    assert!(is_weekly_release_due(tuesday_catchup, &st, true, 0, 2, "v"));
+
+    // Once Monday/Tuesday evaluation succeeds, no further runs trigger until next Monday
+    st.last_release_success_at = Some(sixteen_min_later);
+    st.last_release_error = None;
+    st.active_version = Some("v2026.W49".to_string());
+    assert!(!is_weekly_release_due(
+        tuesday_catchup,
+        &st,
+        true,
+        0,
+        2,
+        "v"
+    ));
+
+    // Cold-bootstrapped replica that already loaded v2026.W49 skips redundant rebuild
+    let cold_boot = DbState {
+        initial_bootstrapped: true,
+        active_version: Some("v2026.W49".to_string()),
+        ..DbState::default()
+    };
+    assert!(!is_weekly_release_due(
+        tuesday_catchup,
+        &cold_boot,
+        true,
+        0,
+        2,
+        "v"
+    ));
+
+    // Failed daily live sync retries after 15m instead of waiting 24h
+    let sync_fail_ts = Utc.with_ymd_and_hms(2026, 11, 30, 4, 0, 0).unwrap();
+    let sync_err_state = DbState {
+        last_sync_attempt_at: Some(sync_fail_ts),
+        last_sync_error: Some("503".to_string()),
+        ..DbState::default()
+    };
+    assert!(!is_live_sync_due(
+        Utc.with_ymd_and_hms(2026, 11, 30, 4, 10, 0).unwrap(),
+        &sync_err_state,
+        86_400
+    ));
+    assert!(is_live_sync_due(
+        Utc.with_ymd_and_hms(2026, 11, 30, 4, 16, 0).unwrap(),
+        &sync_err_state,
+        86_400
+    ));
 }

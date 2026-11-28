@@ -18,6 +18,8 @@ pub struct Settings {
     pub initial_bootstrap_url: String,
     pub initial_snapshot_retention: i32,
     pub cors_allow_origins: String,
+    pub github_dispatch_repo: String,
+    pub github_dispatch_token: Option<String>,
 }
 
 fn default_assets_dir() -> PathBuf {
@@ -66,6 +68,8 @@ impl Default for Settings {
                     .to_string(),
             initial_snapshot_retention: 5,
             cors_allow_origins: "*".to_string(),
+            github_dispatch_repo: "daviante-org/dgip-data".to_string(),
+            github_dispatch_token: None,
         }
     }
 }
@@ -112,6 +116,15 @@ impl Settings {
             .unwrap_or(def.initial_snapshot_retention);
         let cors_allow_origins =
             env::var("DGIP_CORS_ALLOW_ORIGINS").unwrap_or(def.cors_allow_origins);
+        let github_dispatch_repo = env::var("DGIP_GITHUB_DISPATCH_REPO")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(def.github_dispatch_repo);
+        let github_dispatch_token = env::var("DGIP_GITHUB_DISPATCH_TOKEN")
+            .ok()
+            .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+            .filter(|s| !s.is_empty());
 
         Self {
             database_url,
@@ -127,6 +140,8 @@ impl Settings {
             initial_bootstrap_url,
             initial_snapshot_retention,
             cors_allow_origins,
+            github_dispatch_repo,
+            github_dispatch_token,
         }
     }
 
